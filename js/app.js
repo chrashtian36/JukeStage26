@@ -272,6 +272,7 @@
       let { data: uRows } = await db.from('users')
         .select('id, role, display_name, auth_id').eq('auth_id', session.user.id).limit(1);
       let userData = uRows?.[0] || null;
+      if (!userData) userData = await _claimArtistProfile(session.user.id);
       if (!userData) {
         const { data: uByEmail } = await db.from('users')
           .select('id, role, display_name, auth_id').eq('email', session.user.email).limit(1);
@@ -388,6 +389,7 @@
       .select('id, role, display_name, auth_id').eq('auth_id', data.user.id).limit(1);
     let userData = uRows?.[0] || null;
 
+    if (!userData) userData = await _claimArtistProfile(data.user.id);
     if (!userData) {
       const { data: uByEmail } = await db.from('users')
         .select('id, role, display_name, auth_id').eq('email', artistPendingEmail).limit(1);
@@ -1308,6 +1310,132 @@
   }
 
   // ════════════════════════════════════════════
+  // ADMIN — ARTIESTEN AANMAKEN & BEHEREN
+  // Vereist migratie 20261230120000_admin_managed_artists.sql
+  // ════════════════════════════════════════════
+  const MANAGED_KEY = 'jukestage_managed_artist';
+  let managedArtist = null; // artiest die de admin nu beheert, of null
+
+  // Koppelt een door de admin klaargezet profiel aan deze login (match op geverifieerd e-mailadres)
+  async function _claimArtistProfile(authId) {
+    const { error } = await db.rpc('claim_artist_profile');
+    if (error) { console.warn('claim_artist_profile:', error.message); return null; }
+    const { data } = await db.from('users')
+      .select('id, role, display_name, auth_id').eq('auth_id', authId).limit(1);
+    return data?.[0] || null;
+  }
+
+  async function _loadManagedArtist() {
+    managedArtist = null;
+    if (currentUser?.role !== 'admin') return null;
+    let id = null;
+    try { id = sessionStorage.getItem(MANAGED_KEY); } catch(e) {}
+    if (!id) return null;
+    const { data } = await db.from('artists').select('*').eq('id', id).limit(1);
+    managedArtist = data?.[0] || null;
+    if (!managedArtist) { try { sessionStorage.removeItem(MANAGED_KEY); } catch(e) {} }
+    return managedArtist;
+  }
+
+  async function _managedGigRows() {
+    const { data } = await db.from('gig_artists')
+      .select('gig_id, gigs(*)').eq('artist_id', managedArtist.id);
+    return data || [];
+  }
+
+  function _renderManageBar() {
+    const bar = document.getElementById('admin-manage-bar');
+    if (!bar) return;
+    bar.style.display = currentUser?.role === 'admin' ? 'flex' : 'none';
+    bar.classList.toggle('managing', !!managedArtist);
+    document.getElementById('admin-manage-label').textContent =
+      managedArtist ? 'Je beheert: ' + managedArtist.name : 'Artiesten beheren';
+    document.getElementById('btn-manage-stop').style.display = managedArtist ? '' : 'none';
+  }
+
+  // Herladen geeft een schone start: geen wachtrij, songbook of realtime van de vorige artiest
+  function manageArtist(id) {
+    try {
+      if (id) sessionStorage.setItem(MANAGED_KEY, id);
+      else sessionStorage.removeItem(MANAGED_KEY);
+    } catch(e) { showToast('Wisselen lukt niet in deze browser', 'error'); return; }
+    window.location.href = window.location.pathname;
+  }
+
+  let _manageArtists = [];
+  async function openManageArtistsModal() {
+    document.getElementById('manage-artist-name').value = '';
+    document.getElementById('manage-artist-email').value = '';
+    document.getElementById('manage-artist-search').value = '';
+    document.getElementById('modal-manage-artists').classList.add('open');
+    await _refreshManageArtists();
+  }
+
+  async function _refreshManageArtists() {
+    const listEl = document.getElementById('manage-artist-list');
+    listEl.textContent = 'Laden...';
+    const { data, error } = await db.rpc('admin_list_artists');
+    if (error) { listEl.textContent = 'Laden mislukt: ' + error.message; return; }
+    _manageArtists = data || [];
+    renderManageArtists();
+  }
+
+  function renderManageArtists() {
+    const listEl = document.getElementById('manage-artist-list');
+    const q = document.getElementById('manage-artist-search').value.trim().toLowerCase();
+    listEl.textContent = '';
+    _manageArtists.filter(a => (a.name || '').toLowerCase().includes(q)).forEach(a => {
+      const row = document.createElement('div');
+      row.className = 'manage-artist-row';
+      const info = document.createElement('div');
+      info.className = 'manage-artist-info';
+      const name = document.createElement('div');
+      name.textContent = a.name;
+      const status = document.createElement('div');
+      status.className = 'manage-artist-status';
+      status.textContent = a.claimed ? 'Heeft eigen login'
+        : a.email ? 'Wacht op eerste login: ' + a.email : 'Nog geen e-mailadres';
+      info.append(name, status);
+      row.append(info);
+      if (!a.claimed) {
+        const mail = document.createElement('button');
+        mail.className = 'btn btn-secondary';
+        mail.textContent = 'E-mail';
+        mail.onclick = () => setManagedArtistEmail(a);
+        row.append(mail);
+      }
+      const go = document.createElement('button');
+      go.className = 'btn btn-primary';
+      go.textContent = 'Beheer';
+      go.onclick = () => manageArtist(a.id);
+      row.append(go);
+      listEl.append(row);
+    });
+    if (!listEl.children.length) listEl.textContent = 'Geen artiesten gevonden';
+  }
+
+  async function createManagedArtist() {
+    const name  = document.getElementById('manage-artist-name').value.trim();
+    const email = document.getElementById('manage-artist-email').value.trim();
+    if (!name) { showToast('Vul een naam in', 'error'); return; }
+    const btn = document.getElementById('btn-create-managed-artist');
+    btn.disabled = true;
+    const { data: id, error } = await db.rpc('admin_create_artist', { p_name: name, p_email: email || null });
+    btn.disabled = false;
+    if (error) { showToast('Aanmaken mislukt: ' + error.message, 'error'); return; }
+    manageArtist(id);
+  }
+
+  async function setManagedArtistEmail(artist) {
+    const email = window.prompt('E-mailadres waarmee ' + artist.name + ' gaat inloggen:', artist.email || '');
+    if (!email?.trim()) return;
+    const { error } = await db.rpc('admin_set_artist_email', { p_artist_id: artist.id, p_email: email.trim() });
+    if (error) { showToast(error.message, 'error'); return; }
+    showToast('E-mailadres opgeslagen ✓', 'success');
+    _refreshManageArtists();
+  }
+
+  // ════════════════════════════════════════════
   // ARTIEST — DATA LADEN
   // ════════════════════════════════════════════
   async function loadArtistData() {
@@ -1321,6 +1449,9 @@
       if (uaErr) console.warn('user_artists query failed:', uaErr.message);
       else uArtists = _uaData;
     }
+    const managed = await _loadManagedArtist();
+    if (managed) uArtists = [{ artist_id: managed.id, artists: managed }];
+    _renderManageBar();
     if (uArtists?.[0]) {
       currentArtist = uArtists[0].artists;
       document.getElementById('artist-display-name').textContent = currentArtist.name || currentUser.name || 'Artiest';
@@ -1330,7 +1461,10 @@
 
     const _ugId = currentUser.id;
     let userGigs = null;
-    if (_ugId) {
+    if (managedArtist) {
+      // Alleen gigs van de beheerde artiest, zodat een import nooit in een andere gig belandt
+      userGigs = await _managedGigRows();
+    } else if (_ugId) {
       const { data: _ugData, error: ugErr } = await db.from('user_gigs')
         .select('gig_id, gigs(*)').eq('user_id', _ugId);
       if (ugErr) console.warn('user_gigs query failed:', ugErr.message);
@@ -1429,8 +1563,9 @@
     const listEl = document.getElementById('gig-switch-list');
     listEl.innerHTML = '<div class="empty-state"><p>Laden...</p></div>';
 
-    const { data: userGigs } = await db.from('user_gigs')
+    const { data: ownGigs } = managedArtist ? { data: await _managedGigRows() } : await db.from('user_gigs')
       .select('gig_id, gigs(*)').eq('user_id', currentUser.id);
+    const userGigs = ownGigs;
     const sorted = (userGigs || []).filter(ug => ug.gigs).sort((a, b) => {
       const order = { live: 0, upcoming: 1, finished: 2 };
       return (order[a.gigs.status] ?? 3) - (order[b.gigs.status] ?? 3)
@@ -2623,7 +2758,7 @@
     // Fill gig selector dropdown with all user gigs
     const _selEl = document.getElementById('settings-gig-select');
     if (_selEl && currentUser?.id) {
-      const { data: _allUG } = await db.from('user_gigs')
+      const { data: _allUG } = managedArtist ? { data: await _managedGigRows() } : await db.from('user_gigs')
         .select('gig_id, gigs(id, name, venue, status, gig_date)').eq('user_id', currentUser.id);
       if (_allUG?.length) {
         const _order = { live: 0, upcoming: 1, finished: 2 };
@@ -3115,9 +3250,15 @@
 
     // Stap 3: artist_songs links aanmaken voor alle IDs
     if (importArtistId && allIds.length) {
-      await db.from('artist_songs').insert(
+      const { error: linkErr } = await db.from('artist_songs').insert(
         allIds.map(id => ({ artist_id: importArtistId, song_id: id }))
       );
+      if (linkErr) {
+        // Sluiten: opnieuw kiezen herkent de al opgeslagen nummers, dus geen dubbele songs
+        showToast('Koppelen aan artiest mislukt: ' + linkErr.message, 'error');
+        closeModal('modal-csv-import');
+        return;
+      }
     }
 
     // Stap 4: gig_songs voor nieuwe songs direct toevoegen
@@ -3643,7 +3784,10 @@
 
   async function logout() {
     await db.auth.signOut();
+    try { sessionStorage.removeItem(MANAGED_KEY); } catch(e) {}
+    managedArtist = null;
     currentUser = null; currentGig = null; currentArtist = null;
+    _renderManageBar();
     allSongs = [];
     playedCountThisSession = 0;
     const sbList = document.getElementById('artist-songbook-list');
@@ -3713,6 +3857,7 @@
     let { data: _uRows2 } = await db.from('users')
       .select('id, role, display_name, auth_id').eq('auth_id', session.user.id).limit(1);
     let _userData2 = _uRows2?.[0] || null;
+    if (!_userData2) _userData2 = await _claimArtistProfile(session.user.id);
     if (!_userData2) {
       const { data: _uByEmail2 } = await db.from('users')
         .select('id, role, display_name, auth_id').eq('email', session.user.email).limit(1);

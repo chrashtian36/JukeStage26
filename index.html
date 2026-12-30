@@ -429,6 +429,13 @@
       <div class="active-gig-pill-switch" id="active-gig-pill-switch">WISSEL ›</div>
     </div>
 
+    <!-- Admin: artiest aanmaken / beheren -->
+    <div class="admin-manage-bar" id="admin-manage-bar" style="display:none;">
+      <div id="admin-manage-label">Artiesten beheren</div>
+      <button class="btn btn-secondary" onclick="openManageArtistsModal()">Kies artiest</button>
+      <button class="btn btn-primary" id="btn-manage-stop" style="display:none;" onclick="manageArtist(null)">Stop</button>
+    </div>
+
     <!-- Artist + Gig info bar -->
     <div class="artist-info-bar" id="artist-info-bar">
       <div>
@@ -906,6 +913,22 @@
     <div style="margin-top:12px;">
       <button class="btn btn-secondary btn-full" onclick="closeModal('modal-gig-switch')">Sluiten</button>
     </div>
+  </div>
+</div>
+
+<!-- ═══════════════════════ MODAL: Artiesten beheren (admin) ═══════════════════════ -->
+<div class="modal-overlay" id="modal-manage-artists">
+  <div class="modal">
+    <div class="modal-handle"></div>
+    <div class="modal-title">Artiesten beheren</div>
+    <label class="input-label" for="manage-artist-name">Nieuwe artiest</label>
+    <input type="text" class="input-field" id="manage-artist-name" placeholder="Artiestennaam" autocomplete="off">
+    <input type="email" class="input-field" id="manage-artist-email" placeholder="E-mailadres (mag later)" autocomplete="off" style="margin-top:8px;">
+    <button class="btn btn-primary btn-full" id="btn-create-managed-artist" style="margin:10px 0 20px;" onclick="createManagedArtist()">Aanmaken en beheren</button>
+    <label class="input-label" for="manage-artist-search">Bestaande artiesten</label>
+    <input type="text" class="input-field" id="manage-artist-search" placeholder="Zoek op naam" autocomplete="off" oninput="renderManageArtists()">
+    <div id="manage-artist-list"></div>
+    <button class="btn btn-ghost btn-full" style="margin-top:12px;" onclick="closeModal('modal-manage-artists')">Sluiten</button>
   </div>
 </div>
 
