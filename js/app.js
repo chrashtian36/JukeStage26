@@ -1104,10 +1104,7 @@
         const map = {};
         items.forEach(x => {
           const songRows = rows.filter(y => x.ids.includes(String(y.song_id)));
-          // Zoekt deze artiest automatisch, dan telt alleen een zelf opgeslagen link
-          const search = _searchTabs(x.songs);
-          const own = search && songRows.find(y => String(y.artist_id) === String(myId) && y.tabs_url);
-          const tabs = own ? { url: own.tabs_url, name: null } : search || _pickTabs(songRows, artists, myId);
+          const tabs = _pickTabs(songRows, artists, myId);
           x.ids.forEach(id => { map[id] = tabs; });
         });
         return map;
@@ -2064,7 +2061,8 @@
           ${_performerHtml(performers[sid])}
           ${reqNames ? `<div class="requester-badge">${multiReq ? '👥' : '🎵'} ${t('lbl-requested-by')} ${reqNames}${multiReq ? ` <span class="multi-req-badge">${g.reqs.length}×</span>` : ''}</div>` : ''}
           ${g.messages.map(m => `<div class="queue-message-item">${m.name ? `<strong>${m.name}:</strong> ` : ''}"${m.msg}"</div>`).join('')}
-          ${_tabsLinkHtml(sid in gigTabs ? gigTabs[sid] : _searchTabs(g.song) || { url: g.ug })}
+          ${_tabsLinkHtml(sid in gigTabs ? gigTabs[sid] : { url: g.ug })}
+          ${_tabsLinkHtml(_searchTabs(g.song))}
         </div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           ${isPlaying
@@ -2261,8 +2259,8 @@
       .eq('artist_id', ownArtistId);
 
     if (songsErr) { console.error('loadArtistSongbook:', songsErr.message); return; }
-    const ownTabs = {}, savedTabs = {}; // savedTabs: alleen zelf opgeslagen links
-    (await _fetchTabRows([ownArtistId])).forEach(x => { ownTabs[x.song_id] = _tabUrl(x); savedTabs[x.song_id] = x.tabs_url || null; });
+    const ownTabs = {};
+    (await _fetchTabRows([ownArtistId])).forEach(x => { ownTabs[x.song_id] = _tabUrl(x); });
     const searchSel = document.getElementById('songbook-tabs-search');
     if (searchSel) searchSel.value = currentArtist.tabs_search || '';
 
@@ -2303,7 +2301,6 @@
       return {
         ...s.songs,
         ug_tabs: ownTabs[s.songs.id] ?? null, // eigen link, anders de algemene
-        _savedTabs: savedTabs[s.songs.id] || null,
         song_category: cat,
         _artistName: s.artists?.name,
         _gigSongId: gs?.id || null,
@@ -2379,7 +2376,8 @@
             </button>` : ''}
           </div>
         </div>
-        ${_tabsLinkHtml(song._savedTabs ? { url: song._savedTabs } : _searchTabs(song) || { url: song.ug_tabs })}
+        ${_tabsLinkHtml({ url: song.ug_tabs })}
+        ${_tabsLinkHtml(_searchTabs(song))}
       </div>`;
     };
 
