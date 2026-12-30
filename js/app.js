@@ -1084,9 +1084,15 @@
     loadArtistQueue();
   }
 
+  // Links naast elkaar; op een smal scherm vallen ze onder elkaar
+  function _tabsRowHtml(...tabs) {
+    const links = tabs.map(_tabsLinkHtml).join('');
+    return links ? `<div style="display:flex;flex-wrap:wrap;column-gap:8px;">${links}</div>` : '';
+  }
+
   function _tabsLinkHtml(tabs) {
     if (!tabs || !/^https?:\/\//i.test(tabs.url || '')) return '';
-    return `<a href="${_escHtml(tabs.url)}" target="_blank" rel="noopener" class="ug-link" onclick="event.stopPropagation()">
+    return `<a href="${_escHtml(tabs.url)}" target="_blank" rel="noopener" class="ug-link" style="flex:1 1 130px;" onclick="event.stopPropagation()">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
       ${tabs.label ? tabs.label : tabs.name ? 'Tabs van ' + _escHtml(tabs.name) : 'Tabs / Akkoorden'}
     </a>`;
@@ -2061,8 +2067,7 @@
           ${_performerHtml(performers[sid])}
           ${reqNames ? `<div class="requester-badge">${multiReq ? '👥' : '🎵'} ${t('lbl-requested-by')} ${reqNames}${multiReq ? ` <span class="multi-req-badge">${g.reqs.length}×</span>` : ''}</div>` : ''}
           ${g.messages.map(m => `<div class="queue-message-item">${m.name ? `<strong>${m.name}:</strong> ` : ''}"${m.msg}"</div>`).join('')}
-          ${_tabsLinkHtml(sid in gigTabs ? gigTabs[sid] : { url: g.ug })}
-          ${_tabsLinkHtml(_searchTabs(g.song))}
+          ${_tabsRowHtml(sid in gigTabs ? gigTabs[sid] : { url: g.ug }, _searchTabs(g.song))}
         </div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           ${isPlaying
@@ -2376,8 +2381,7 @@
             </button>` : ''}
           </div>
         </div>
-        ${_tabsLinkHtml({ url: song.ug_tabs })}
-        ${_tabsLinkHtml(_searchTabs(song))}
+        ${_tabsRowHtml({ url: song.ug_tabs }, _searchTabs(song))}
       </div>`;
     };
 
