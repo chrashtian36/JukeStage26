@@ -932,6 +932,18 @@
   // ════════════════════════════════════════════
   // VOTER — SONGS
   // ════════════════════════════════════════════
+  // Sleutel om hetzelfde nummer te herkennen: alleen schrijfwijze gelijktrekken (hoofdletters, accenten,
+  // leestekens, & = and, "The" vóór de artiest). Bewust niet fuzzy: "acoustic", "live" en "feat." blijven staan.
+  function _normText(v) {
+    const raw = (v || '').trim().toLowerCase();
+    return raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/&/g, ' and ').replace(/['’‘`´]/g, '')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ').trim() || raw;
+  }
+  function _songKey(title, artist) {
+    return _normText(title) + '|' + _normText(artist).replace(/^the /, '');
+  }
+
   // Alle nummers van de gig, over alle gekoppelde artiesten heen. Gebruikt door voter- én artiestlijst.
   // Eén item per titel+artiest: { song_id, ids[], songs, gigSongId, artistNames[], artistIds[], addedAt, visible }
   async function _fetchGigSongList(gig) {
@@ -959,8 +971,8 @@
       // Gearchiveerd of handmatig uit = niet tonen; optioneel alleen in 'full' modus
       const visible = cat !== 'archived' && !(gs && gs.is_active === false) && (cat === 'core' || gigMode === 'full');
 
-      // Dedupliceert op titel+genormaliseerde artiest (incl. "The"-matching)
-      const key = (as.songs.title || '').trim().toLowerCase() + '|' + _normArtist(as.songs.original_artist);
+      // Zelfde nummer in een andere schrijfwijze = één kaart
+      const key = _songKey(as.songs.title, as.songs.original_artist);
       let item = songMap[key];
       if (!item) {
         item = songMap[key] = { song_id: sid, ids: [], songs: as.songs, gigSongId: visible ? gs?.id || null : null,
@@ -1046,11 +1058,37 @@
     return { url: _tabUrl(other), name: artists.find(a => String(a.id) === String(other.artist_id))?.name || null };
   }
 
+  // Automatisch zoeken op Songsterr per instrument (artists.tabs_search: 'drum' | 'bass' | 'guitar' | null)
+  const TABS_SEARCH = { drum: '🥁 Zoek drumtab', bass: '🎸 Zoek bastab', guitar: '🎸 Zoek gitaartab' };
+  function _searchTabs(song) {
+    const inst = currentArtist?.tabs_search;
+    if (!TABS_SEARCH[inst] || !song?.title) return null;
+    const q = [song.original_artist, song.title].filter(Boolean).join(' ');
+    return { url: 'https://www.songsterr.com/?pattern=' + encodeURIComponent(q) + '&inst=' + inst, label: TABS_SEARCH[inst] };
+  }
+
+  async function setTabsSearch(select) {
+    if (!currentArtist) return;
+    const value = select.value || null;
+    select.disabled = true;
+    const { error } = await db.rpc('set_artist_tabs_search', { p_artist_id: currentArtist.id, p_value: value });
+    select.disabled = false;
+    if (error) {
+      select.value = currentArtist.tabs_search || '';
+      showToast('Opslaan mislukt: ' + error.message, 'error');
+      return;
+    }
+    currentArtist.tabs_search = value;
+    showToast('Opgeslagen ✓', 'success');
+    await loadArtistSongbook(); // leegt ook de cache met tabs-links
+    loadArtistQueue();
+  }
+
   function _tabsLinkHtml(tabs) {
     if (!tabs || !/^https?:\/\//i.test(tabs.url || '')) return '';
     return `<a href="${_escHtml(tabs.url)}" target="_blank" rel="noopener" class="ug-link" onclick="event.stopPropagation()">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-      ${tabs.name ? 'Tabs van ' + _escHtml(tabs.name) : 'Tabs / Akkoorden'}
+      ${tabs.label ? tabs.label : tabs.name ? 'Tabs van ' + _escHtml(tabs.name) : 'Tabs / Akkoorden'}
     </a>`;
   }
 
@@ -1065,7 +1103,11 @@
         const rows = await _fetchTabRows(artists.map(a => a.id));
         const map = {};
         items.forEach(x => {
-          const tabs = _pickTabs(rows.filter(y => x.ids.includes(String(y.song_id))), artists, myId);
+          const songRows = rows.filter(y => x.ids.includes(String(y.song_id)));
+          // Zoekt deze artiest automatisch, dan telt alleen een zelf opgeslagen link
+          const search = _searchTabs(x.songs);
+          const own = search && songRows.find(y => String(y.artist_id) === String(myId) && y.tabs_url);
+          const tabs = own ? { url: own.tabs_url, name: null } : search || _pickTabs(songRows, artists, myId);
           x.ids.forEach(id => { map[id] = tabs; });
         });
         return map;
@@ -2022,7 +2064,7 @@
           ${_performerHtml(performers[sid])}
           ${reqNames ? `<div class="requester-badge">${multiReq ? '👥' : '🎵'} ${t('lbl-requested-by')} ${reqNames}${multiReq ? ` <span class="multi-req-badge">${g.reqs.length}×</span>` : ''}</div>` : ''}
           ${g.messages.map(m => `<div class="queue-message-item">${m.name ? `<strong>${m.name}:</strong> ` : ''}"${m.msg}"</div>`).join('')}
-          ${_tabsLinkHtml(sid in gigTabs ? gigTabs[sid] : { url: g.ug })}
+          ${_tabsLinkHtml(sid in gigTabs ? gigTabs[sid] : _searchTabs(g.song) || { url: g.ug })}
         </div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           ${isPlaying
@@ -2219,8 +2261,10 @@
       .eq('artist_id', ownArtistId);
 
     if (songsErr) { console.error('loadArtistSongbook:', songsErr.message); return; }
-    const ownTabs = {};
-    (await _fetchTabRows([ownArtistId])).forEach(x => { ownTabs[x.song_id] = _tabUrl(x); });
+    const ownTabs = {}, savedTabs = {}; // savedTabs: alleen zelf opgeslagen links
+    (await _fetchTabRows([ownArtistId])).forEach(x => { ownTabs[x.song_id] = _tabUrl(x); savedTabs[x.song_id] = x.tabs_url || null; });
+    const searchSel = document.getElementById('songbook-tabs-search');
+    if (searchSel) searchSel.value = currentArtist.tabs_search || '';
 
     // Probeer song_category op te halen — kolom bestaat mogelijk nog niet
     let categoryMap = {};
@@ -2259,6 +2303,7 @@
       return {
         ...s.songs,
         ug_tabs: ownTabs[s.songs.id] ?? null, // eigen link, anders de algemene
+        _savedTabs: savedTabs[s.songs.id] || null,
         song_category: cat,
         _artistName: s.artists?.name,
         _gigSongId: gs?.id || null,
@@ -2334,7 +2379,7 @@
             </button>` : ''}
           </div>
         </div>
-        ${_tabsLinkHtml({ url: song.ug_tabs })}
+        ${_tabsLinkHtml(song._savedTabs ? { url: song._savedTabs } : _searchTabs(song) || { url: song.ug_tabs })}
       </div>`;
     };
 
@@ -3166,50 +3211,52 @@
     URL.revokeObjectURL(url);
   }
 
+  // Haalt alle rijen op; Supabase geeft er standaard maximaal 1000 per keer
+  async function _fetchAllRows(makeQuery) {
+    const rows = [];
+    for (;;) {
+      const { data, error } = await makeQuery().range(rows.length, rows.length + 999);
+      if (error) throw error;
+      if (!data?.length) return rows;
+      rows.push(...data);
+    }
+  }
+
   async function handleCSVFile(input) {
     const file = input.files[0];
     if (!file) return;
 
-    // Songs die al gekoppeld zijn aan deze artiest (echte duplicaten → overslaan)
-    let ownKeys = new Map(); // key → { song_id, url }
-    if (currentArtist) {
-      const { data: existing } = await db.from('artist_songs')
-        .select('song_id, songs(title, original_artist)').eq('artist_id', currentArtist.id);
-      const tabs = {};
-      (await _fetchTabRows([currentArtist.id])).forEach(x => { tabs[x.song_id] = _tabUrl(x); });
-      (existing || []).forEach(row => {
-        if (row.songs?.title) {
-          ownKeys.set(
-            row.songs.title.trim().toLowerCase() + '|' +
-            (row.songs.original_artist || '').trim().toLowerCase(),
-            { song_id: row.song_id, url: tabs[row.song_id] || null }
-          );
-        }
+    // ownKeys: al in het songbook van deze artiest. globalSongMap: bestaat al in JukeStage.
+    const ownKeys = new Map();       // key → { song_id, url }
+    const globalSongMap = new Map(); // key → { id, title, original_artist }
+    try {
+      if (currentArtist) {
+        const existing = await _fetchAllRows(() => db.from('artist_songs')
+          .select('song_id, songs(title, original_artist)').eq('artist_id', currentArtist.id).order('song_id'));
+        const tabs = {};
+        (await _fetchTabRows([currentArtist.id])).forEach(x => { tabs[x.song_id] = _tabUrl(x); });
+        existing.forEach(row => {
+          if (!row.songs?.title) return;
+          const key = _songKey(row.songs.title, row.songs.original_artist);
+          if (!ownKeys.has(key)) ownKeys.set(key, { song_id: row.song_id, url: tabs[row.song_id] || null });
+        });
+      }
+      const globalSongs = await _fetchAllRows(() => db.from('songs').select('id, title, original_artist').order('id'));
+      globalSongs.forEach(s => {
+        const key = _songKey(s.title, s.original_artist);
+        if (!globalSongMap.has(key)) globalSongMap.set(key, s);
       });
+    } catch (err) {
+      // Zonder deze controle zou de import dubbele nummers aanmaken
+      showToast('Bestaande nummers ophalen mislukt, import gestopt: ' + err.message, 'error');
+      input.value = '';
+      return;
     }
 
     Papa.parse(file, {
       header: true,
       skipEmptyLines: true,
-      complete: async (results) => {
-        // Verzamel unieke titels uit de CSV om globale DB-check te beperken
-        const titlesInCSV = [...new Set(
-          results.data.map(r => (r['titel'] || '').trim()).filter(Boolean)
-        )];
-
-        // Zoek bestaande songs in de DB op basis van die titels
-        let globalSongMap = {}; // 'title_lower|artist_lower' → song_id
-        if (titlesInCSV.length > 0) {
-          const { data: globalSongs } = await db.from('songs')
-            .select('id, title, original_artist').in('title', titlesInCSV);
-          (globalSongs || []).forEach(s => {
-            const key = s.title.trim().toLowerCase() + '|' + (s.original_artist || '').trim().toLowerCase();
-            if (!globalSongMap[key]) globalSongMap[key] = s.id;
-          });
-        }
-
-        _previewCSV(results, ownKeys, globalSongMap);
-      },
+      complete: (results) => _previewCSV(results, ownKeys, globalSongMap),
       error: (err) => showToast('CSV kon niet worden gelezen: ' + err.message, 'error')
     });
   }
@@ -3267,6 +3314,7 @@
 
   function _previewCSV(results, ownKeys, globalSongMap) {
     csvValidRows = []; csvLinkRows = []; csvSkipRows = []; csvErrorRows = []; csvTabRows = [];
+    const seenKeys = new Set();
 
     results.data.forEach((row, idx) => {
       const rowNum = idx + 2; // rij 1 = header
@@ -3274,15 +3322,21 @@
       if (!result.valid) {
         csvErrorRows.push({ rowNum, errors: result.errors });
       } else {
-        const key = result.data.title.toLowerCase() + '|' + result.data.original_artist.toLowerCase();
+        const key = _songKey(result.data.title, result.data.original_artist);
         const own = ownKeys.get(key);
+        const known = globalSongMap.get(key);
+        if (seenKeys.has(key)) {
+          csvSkipRows.push({ rowNum, title: result.data.title, artist: result.data.original_artist, reason: 'staat dubbel in dit bestand' });
+          return;
+        }
+        seenKeys.add(key);
         if (own && result.data.ug_tabs && result.data.ug_tabs !== own.url) {
           csvTabRows.push({ song_id: own.song_id, url: result.data.ug_tabs, title: result.data.title, original_artist: result.data.original_artist, song_category: result.data.song_category });
         } else if (own) {
           csvSkipRows.push({ rowNum, title: result.data.title, artist: result.data.original_artist });
-        } else if (globalSongMap[key]) {
+        } else if (known) {
           // Bestaat al in DB, maar nog niet gekoppeld aan deze artiest
-          csvLinkRows.push({ ...result.data, _existingSongId: globalSongMap[key] });
+          csvLinkRows.push({ ...result.data, _existingSongId: known.id, _existing: known, _rowNum: rowNum });
         } else {
           csvValidRows.push(result.data);
         }
@@ -3295,7 +3349,7 @@
       `<span class="csv-summary-pill valid">✓ ${csvValidRows.length} nieuw</span>` +
       (csvLinkRows.length  ? `<span class="csv-summary-pill link">↷ ${csvLinkRows.length} al bekend, wordt gekoppeld</span>` : '') +
       (csvTabRows.length   ? `<span class="csv-summary-pill link">🎸 ${csvTabRows.length} akkoordenlink${csvTabRows.length !== 1 ? 's' : ''} bijwerken</span>` : '') +
-      (csvSkipRows.length  ? `<span class="csv-summary-pill skipped">↷ ${csvSkipRows.length} al in songbook</span>` : '') +
+      (csvSkipRows.length  ? `<span class="csv-summary-pill skipped">↷ ${csvSkipRows.length} overgeslagen</span>` : '') +
       (csvErrorRows.length ? `<span class="csv-summary-pill error">✗ ${csvErrorRows.length} ongeldig</span>` : '');
 
     // Preview tabel (eerste 10 nieuwe rijen; link-rijen worden ook getoond)
@@ -3326,7 +3380,10 @@
     const errorList = document.getElementById('csv-error-list');
     const errorItems = [
       ...csvErrorRows.flatMap(e => e.errors.map(msg => `Rij ${e.rowNum}: ${msg}`)),
-      ...csvSkipRows.map(s => `Rij ${s.rowNum}: "${s.title}" — ${s.artist} (al in songbook, overgeslagen)`)
+      // Andere schrijfwijze: laat zien waaraan gekoppeld wordt, zodat het te controleren is
+      ...csvLinkRows.filter(r => r.title !== r._existing.title || r.original_artist !== (r._existing.original_artist || ''))
+        .map(r => `Rij ${r._rowNum}: "${_escHtml(r.title)}" — ${_escHtml(r.original_artist)} wordt gekoppeld aan "${_escHtml(r._existing.title)}" — ${_escHtml(r._existing.original_artist)}`),
+      ...csvSkipRows.map(s => `Rij ${s.rowNum}: "${_escHtml(s.title)}" — ${_escHtml(s.artist)} (${s.reason || 'al in songbook'}, overgeslagen)`)
     ];
     if (errorItems.length > 0) {
       errorList.style.display = 'block';
