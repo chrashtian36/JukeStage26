@@ -290,7 +290,6 @@
         badge.textContent = currentUser.role === 'admin' ? 'ADMIN' : 'ARTIEST';
         badge.className = currentUser.role === 'admin' ? 'badge badge-red' : 'badge badge-chrome';
         if (currentUser.role === 'admin') {
-          document.getElementById('admin-direct-add').style.display = 'block';
           document.getElementById('itab-analytics-btn').style.display = '';
         }
         showView('view-artist');
@@ -483,7 +482,6 @@
     badge.textContent = currentUser.role === 'admin' ? 'ADMIN' : 'ARTIEST';
     badge.className   = currentUser.role === 'admin' ? 'badge badge-red' : 'badge badge-chrome';
     if (currentUser.role === 'admin') {
-      document.getElementById('admin-direct-add').style.display = 'block';
       document.getElementById('itab-analytics-btn').style.display = '';
     }
     showView('view-artist');
@@ -792,6 +790,8 @@
   // ════════════════════════════════════════════
   async function loadVoterQueue() {
     if (!currentGig) return;
+    const voteOnly = _applyVoteOnlyMode();
+    const performers = await _getPerformers(currentGig);
 
     const { data: playing } = await db.from('requests')
       .select('*, songs(title, original_artist, karaoke_url)')
@@ -855,7 +855,7 @@
 
     const list = document.getElementById('voter-queue-list');
     if (!requests || requests.length === 0) {
-      list.innerHTML = `<div class="empty-state"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18V5l12-3v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="15" r="3"/></svg><p>${t('empty-queue-voter')}</p></div>`;
+      list.innerHTML = `<div class="empty-state"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18V5l12-3v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="15" r="3"/></svg><p>${t(voteOnly ? 'empty-queue-vote-only' : 'empty-queue-voter')}</p></div>`;
       return;
     }
 
@@ -871,6 +871,8 @@
         return ia - ib;
       });
     }
+    // Alleen stemmen: het publiek liket de lijst zelf in volgorde
+    if (voteOnly) requests.sort((a, b) => (voteMap[b.id] || 0) - (voteMap[a.id] || 0));
 
     list.innerHTML = requests.map((req, i) => {
       const voted = votedRequestIds.has(req.id);
@@ -882,7 +884,8 @@
         <div class="queue-num">${i + 1}</div>
         <div style="flex:1;min-width:0;">
           <div class="queue-song-title">${req.songs?.title || 'Onbekend'}</div>
-          <div class="queue-song-meta">${req.songs?.original_artist || ''}${req.message ? ' · "' + req.message + '"' : ''}</div>
+          <div class="queue-song-meta">${req.songs?.original_artist || ''}${req.message && req.voter_session_id ? ' · "' + req.message + '"' : ''}</div>
+          ${_performerHtml(performers[req.song_id])}
           ${requester ? `<div class="requester-badge">🎵 ${requester}</div>` : ''}
         </div>
         ${allowVote
@@ -929,114 +932,208 @@
   // ════════════════════════════════════════════
   // VOTER — SONGS
   // ════════════════════════════════════════════
-  async function loadVoterSongs(query = '') {
-    if (!currentGig) return;
-
+  // Alle nummers van de gig, over alle gekoppelde artiesten heen. Gebruikt door voter- én artiestlijst.
+  // Eén item per titel+artiest: { song_id, ids[], songs, gigSongId, artistNames[], artistIds[], addedAt, visible }
+  async function _fetchGigSongList(gig) {
     const { data: gigArtists } = await db.from('gig_artists')
-      .select('artist_id, artists(name)').eq('gig_id', currentGig.id);
-    const artistIds = gigArtists?.map(ga => ga.artist_id) || [];
-    const gigIsMultiArtist = artistIds.length > 1;
+      .select('artist_id, artists(name)').eq('gig_id', gig.id);
+    const artists = (gigArtists || []).map(ga => ({ id: ga.artist_id, name: ga.artists?.name || '?' }));
+    if (!artists.length) return { artists, items: [] };
 
-    // Haal gig_songs op voor gigSongId mapping (voor vote-koppeling)
-    const { data: gigSongsDb } = await db.from('gig_songs')
-      .select('id, song_id, is_active').eq('gig_id', currentGig.id);
+    const [{ data: gigSongsDb }, { data: artistSongs }] = await Promise.all([
+      db.from('gig_songs').select('id, song_id, is_active').eq('gig_id', gig.id),
+      db.from('artist_songs')
+        .select('song_id, artist_id, artists(name), songs(id, title, original_artist, is_karaoke_available, is_active, song_category, created_at)')
+        .in('artist_id', artists.map(a => a.id))
+    ]);
     const gigSongMap = {};
     gigSongsDb?.forEach(gs => { gigSongMap[gs.song_id] = gs; });
+    const gigMode = gig.repertoire_mode || 'full';
 
-    // Modus bepaalt wat zichtbaar is — dit is de enige bron van waarheid bij refresh
-    const gigMode = currentGig?.repertoire_mode || 'full';
-
-    // Bouw een map: 'title_lower|artist_lower' → { song_id, songs, gigSongId, artistNames[] }
-    // Dedupliceer op titel+artiest zodat dezelfde song van meerdere artiesten als één kaart verschijnt
     const songMap = {};
+    (artistSongs || []).forEach(as => {
+      if (!as.songs) return;
+      const sid = as.song_id;
+      const cat = as.songs.song_category || (as.songs.is_active === false ? 'archived' : 'optional');
+      const gs  = gigSongMap[sid];
+      // Gearchiveerd of handmatig uit = niet tonen; optioneel alleen in 'full' modus
+      const visible = cat !== 'archived' && !(gs && gs.is_active === false) && (cat === 'core' || gigMode === 'full');
 
-    if (artistIds.length > 0) {
-      const { data: artistSongs } = await db.from('artist_songs')
-        .select('song_id, artist_id, artists(name), songs(id, title, original_artist, is_karaoke_available, is_active, song_category, created_at)')
-        .in('artist_id', artistIds);
+      // Dedupliceert op titel+genormaliseerde artiest (incl. "The"-matching)
+      const key = (as.songs.title || '').trim().toLowerCase() + '|' + _normArtist(as.songs.original_artist);
+      let item = songMap[key];
+      if (!item) {
+        item = songMap[key] = { song_id: sid, ids: [], songs: as.songs, gigSongId: visible ? gs?.id || null : null,
+          artistNames: [], artistIds: [], addedAt: as.songs.created_at || null, visible };
+      } else if (visible && (!item.visible || (!item.gigSongId && gs?.id))) {
+        // Voorkeur voor een zichtbare entry met een gig_songs-koppeling
+        item.song_id = sid; item.songs = as.songs; item.gigSongId = gs?.id || null; item.visible = true;
+      }
+      if (!item.ids.includes(String(sid))) item.ids.push(String(sid));
+      if (!item.artistIds.includes(as.artist_id)) {
+        item.artistIds.push(as.artist_id);
+        item.artistNames.push(as.artists?.name || '?');
+      }
+    });
+    return { artists, items: Object.values(songMap) };
+  }
 
-      (artistSongs || []).forEach(as => {
-        if (!as.songs) return;
-        const sid = as.song_id;
-        const cat = as.songs.song_category || (as.songs.is_active === false ? 'archived' : 'optional');
+  // Filter: artist = 'all' | 'shared' | artist_id
+  function _filterSortSongs(items, { query = '', sort = 'recent', core = false, artist = 'all' }) {
+    const q = query.trim().toLowerCase();
+    const title = x => x.songs?.title || '';
+    const res = items.filter(x => x.visible
+      && (!q || title(x).toLowerCase().includes(q) || (x.songs?.original_artist || '').toLowerCase().includes(q))
+      && (!core || x.songs?.song_category === 'core')
+      && (artist === 'all' || (artist === 'shared' ? x.artistIds.length > 1 : x.artistIds.some(id => String(id) === String(artist)))));
+    return res.sort((a, b) => {
+      // Samen (en A–Z): hoe meer artiesten het nummer spelen, hoe hoger
+      if (artist === 'shared' || sort === 'alpha') {
+        const d = b.artistIds.length - a.artistIds.length;
+        if (d) return d;
+      }
+      let c = 0;
+      if (sort === 'recent') c = (b.addedAt || '').localeCompare(a.addedAt || '');
+      if (sort === 'artist') c = (a.songs?.original_artist || '').localeCompare(b.songs?.original_artist || '');
+      return c || title(a).localeCompare(title(b));
+    });
+  }
 
-        // Gearchiveerde nummers nooit tonen
-        if (cat === 'archived') return;
+  function _escHtml(v) {
+    return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
 
-        // gig_songs.is_active=false = handmatig uitgeschakeld
-        const gs = gigSongMap[sid];
-        if (gs && gs.is_active === false) return;
+  // Knoppen Alles / artiest / ★ Samen. Alleen bij meerdere artiesten. Geeft het geldige filter terug.
+  function _renderArtistFilter(elId, artists, current, onPick) {
+    const el = document.getElementById(elId);
+    if (!el) return 'all';
+    el.textContent = '';
+    if (artists.length < 2) { el.style.display = 'none'; return 'all'; }
+    el.style.display = 'flex';
+    const options = [['all', t('filter-all')], ...artists.map(a => [String(a.id), a.name]), ['shared', '★ ' + t('filter-shared')]];
+    const active = options.some(o => o[0] === current) ? current : 'all';
+    options.forEach(([value, label]) => {
+      const b = document.createElement('button');
+      b.className = 'badge song-pill' + (value === active ? ' badge-neon' : '');
+      b.textContent = label;
+      b.onclick = () => onPick(value);
+      el.append(b);
+    });
+    return active;
+  }
 
-        // Optionele nummers alleen in 'full' modus
-        if (cat !== 'core' && gigMode !== 'full') return;
-
-        // Dedupliceert op titel+genormaliseerde artiest (incl. "The"-matching)
-        const key = (as.songs.title || '').toLowerCase() + '|' + _normArtist(as.songs.original_artist);
-        if (!songMap[key]) {
-          songMap[key] = { song_id: sid, songs: as.songs, gigSongId: gs?.id || null, artistNames: [], addedAt: as.songs?.created_at || null };
-        } else if (!songMap[key].gigSongId && gs?.id) {
-          // Geef voorkeur aan entry met een gig_songs-koppeling
-          songMap[key].gigSongId = gs.id;
-          songMap[key].song_id   = sid;
-        }
-        // Voeg artiestnaam toe (vermijd duplicaten)
-        const aName = as.artists?.name;
-        if (aName && !songMap[key].artistNames.includes(aName)) {
-          songMap[key].artistNames.push(aName);
-        }
-      });
+  // ── Akkoordenlinks per artiest (artist_songs.tabs_url), met songs.ug_tabs als algemene terugval ──
+  async function _fetchTabRows(artistIds) {
+    if (!artistIds.length) return [];
+    let { data, error } = await db.from('artist_songs')
+      .select('artist_id, song_id, tabs_url, songs(ug_tabs)').in('artist_id', artistIds);
+    if (error) { // kolom tabs_url bestaat nog niet: alleen algemene links
+      console.warn('tabs_url:', error.message);
+      ({ data } = await db.from('artist_songs')
+        .select('artist_id, song_id, songs(ug_tabs)').in('artist_id', artistIds));
     }
+    return data || [];
+  }
+  const _tabUrl = row => row.tabs_url ?? (row.songs?.ug_tabs || null);
 
-    const allGigSongs = Object.values(songMap);
-    const list = document.getElementById('voter-song-list');
-    if (allGigSongs.length === 0) {
-      list.innerHTML = `<div class="empty-state"><p>${t('empty-songs')}</p></div>`; return;
+  // Eigen link eerst, dan de algemene link van het nummer, anders die van een ander (met naam)
+  function _pickTabs(rows, artists, myId) {
+    const mine = rows.filter(x => String(x.artist_id) === String(myId));
+    const own = mine.find(x => x.tabs_url != null) || mine.find(x => _tabUrl(x));
+    if (own) return _tabUrl(own) ? { url: _tabUrl(own), name: null } : null;
+    const other = rows.find(x => x.tabs_url) || rows.find(x => _tabUrl(x));
+    if (!other) return null;
+    return { url: _tabUrl(other), name: artists.find(a => String(a.id) === String(other.artist_id))?.name || null };
+  }
+
+  function _tabsLinkHtml(tabs) {
+    if (!tabs || !/^https?:\/\//i.test(tabs.url || '')) return '';
+    return `<a href="${_escHtml(tabs.url)}" target="_blank" rel="noopener" class="ug-link" onclick="event.stopPropagation()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+      ${tabs.name ? 'Tabs van ' + _escHtml(tabs.name) : 'Tabs / Akkoorden'}
+    </a>`;
+  }
+
+  // Tabs per nummer in deze gig voor de artiest die nu is ingelogd (of beheerd wordt). Niet voor publiek.
+  let _tabsCache = { key: null, promise: null };
+  function _getGigTabs(gig) {
+    const key = gig.id + '|' + (currentArtist?.id || '');
+    if (_tabsCache.key !== key) {
+      const myId = currentArtist?.id;
+      _tabsCache = { key, promise: (async () => {
+        const { artists, items } = await _fetchGigSongList(gig);
+        const rows = await _fetchTabRows(artists.map(a => a.id));
+        const map = {};
+        items.forEach(x => {
+          const tabs = _pickTabs(rows.filter(y => x.ids.includes(String(y.song_id))), artists, myId);
+          x.ids.forEach(id => { map[id] = tabs; });
+        });
+        return map;
+      })().catch(() => ({})) };
     }
+    return _tabsCache.promise;
+  }
 
-    const showKaraoke = currentGig.allow_karaoke !== false;
-    let filtered = query
-      ? allGigSongs.filter(item => item.songs?.title?.toLowerCase().includes(query.toLowerCase()) || item.songs?.original_artist?.toLowerCase().includes(query.toLowerCase()))
-      : allGigSongs;
-    if (songFilterCore) filtered = filtered.filter(item => item.songs?.song_category === 'core');
+  // Wie speelt dit nummer? Cache per gig, zodat elke stem niet de hele lijst opnieuw ophaalt.
+  let _performerCache = { gigId: null, promise: null };
+  function _getPerformers(gig) {
+    if (_performerCache.gigId !== gig.id) {
+      _performerCache = { gigId: gig.id, promise: _fetchGigSongList(gig).then(({ artists, items }) => {
+        const map = {};
+        if (artists.length > 1) items.forEach(x => x.ids.forEach(id => { map[id] = x.artistNames; }));
+        return map;
+      }).catch(() => ({})) };
+    }
+    return _performerCache.promise;
+  }
+  function _performerHtml(names) {
+    return names?.length ? `<div class="performer-line">${names.length > 1 ? '★ ' : '🎸 '}${_escHtml(names.join(' & '))}</div>` : '';
+  }
 
-    filtered.sort((a, b) => {
-      if (songSortMode === 'recent') {
-        const ta = a.addedAt || '';
-        const tb = b.addedAt || '';
-        if (ta !== tb) return tb.localeCompare(ta);
-        return (a.songs?.title || '').localeCompare(b.songs?.title || '');
-      }
-      if (songSortMode === 'artist') {
-        const ca = (a.songs?.original_artist || '').localeCompare(b.songs?.original_artist || '');
-        if (ca !== 0) return ca;
-        return (a.songs?.title || '').localeCompare(b.songs?.title || '');
-      }
-      // Alfabetisch op titel (default) — multi-artist: gedeelde songs bovenaan
-      if (gigIsMultiArtist) {
-        const aShared = a.artistNames.length > 1 ? 0 : 1;
-        const bShared = b.artistNames.length > 1 ? 0 : 1;
-        if (aShared !== bShared) return aShared - bShared;
-      }
-      return (a.songs?.title || '').localeCompare(b.songs?.title || '');
+  let songFilterArtist = 'all';
+  let _voterSongsRun = 0;
+  async function loadVoterSongs(query = '') {
+    if (!currentGig) return;
+    const run = ++_voterSongsRun;
+    const { artists, items } = await _fetchGigSongList(currentGig);
+    if (run !== _voterSongsRun) return; // nieuwere zoekopdracht is al bezig
+    const gigIsMultiArtist = artists.length > 1;
+
+    songFilterArtist = _renderArtistFilter('song-filter-artists', artists, songFilterArtist, v => {
+      songFilterArtist = v;
+      loadVoterSongs(document.getElementById('voter-search')?.value || '');
     });
 
+    const list = document.getElementById('voter-song-list');
+    const filtered = _filterSortSongs(items, { query, sort: songSortMode, core: songFilterCore, artist: songFilterArtist });
+    if (!filtered.length) { list.innerHTML = `<div class="empty-state"><p>${t('empty-songs')}</p></div>`; return; }
+
+    const showKaraoke = currentGig.allow_karaoke !== false;
     list.innerHTML = filtered.map(item => {
-      const isSongShared = gigIsMultiArtist && item.artistNames.length > 1;
-      // Artiestnaam alleen tonen bij multi-artist gig
-      const performerLabel = gigIsMultiArtist
-        ? (isSongShared ? item.artistNames.join(' & ') : (item.artistNames[0] || ''))
-        : '';
-      return `<div class="song-card${isSongShared ? ' multi-artist' : ''}" data-song-id="${item.song_id}" data-gig-song-id="${item.gigSongId || ''}" data-title="${(item.songs?.title||'').replace(/"/g,'&quot;')}" data-artist="${(item.songs?.original_artist||'').replace(/"/g,'&quot;')}" onclick="openRequestFromCard(this)">`
+      const shared = gigIsMultiArtist && item.artistNames.length > 1;
+      return `<div class="song-card${shared ? ' multi-artist' : ''}" data-song-id="${item.song_id}" data-gig-song-id="${item.gigSongId || ''}" data-title="${_escHtml(item.songs?.title)}" data-artist="${_escHtml(item.songs?.original_artist)}" onclick="openRequestFromCard(this)">`
         + '<div style="display:flex;align-items:center;justify-content:space-between;">'
         + '<div>'
-        + '<div class="song-card-title">' + (item.songs?.title || 'Onbekend') + (isSongShared ? ' <span class="multi-artist-badge">★</span>' : '') + '</div>'
-        + '<div class="song-card-artist">' + (item.songs?.original_artist || '') + (performerLabel ? ' · <span style="color:var(--neon2);">' + performerLabel + '</span>' : '') + '</div>'
+        + '<div class="song-card-title">' + _escHtml(item.songs?.title || 'Onbekend') + (shared ? ' <span class="multi-artist-badge">★</span>' : '') + '</div>'
+        + '<div class="song-card-artist">' + _escHtml(item.songs?.original_artist) + (gigIsMultiArtist ? ' · <span style="color:var(--neon2);">' + _escHtml(item.artistNames.join(' & ')) + '</span>' : '') + '</div>'
         + '</div>'
         + '<div style="display:flex;align-items:center;gap:7px;">'
         + (item.songs?.is_karaoke_available && showKaraoke ? '<span class="badge badge-karaoke">🎤 Lyrics</span>' : '')
         + '<svg viewBox="0 0 24 24" fill="none" stroke="var(--muted)" width="18" height="18"><path d="M9 18l6-6-6-6"/></svg>'
         + '</div></div></div>';
     }).join('');
+  }
+
+  // Gig-instelling "Aanvragen toestaan" uit: publiek stemt alleen op de lijst van de artiest(en)
+  function _applyVoteOnlyMode() {
+    const voteOnly = currentGig?.allow_requests === false;
+    ['itab-request', 'vbtab-request', 'itab-myrequests', 'vbtab-myrequests'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.style.display = voteOnly ? 'none' : '';
+    });
+    const open = id => document.getElementById(id)?.style.display === 'block';
+    if (voteOnly && (open('vtab-request') || open('vtab-myrequests'))) switchVoterTab('queue');
+    return voteOnly;
   }
 
   // ════════════════════════════════════════════
@@ -1161,6 +1258,7 @@
 
   async function submitRequest() {
     if (!currentRequestSong || !currentGig || !voterSession) { showToast('Sessie verlopen', 'error'); return; }
+    if (currentGig.allow_requests === false) { closeModal('modal-request'); return; }
     const message = document.getElementById('request-message').value.trim() || null;
 
     const { data: existing } = await db.from('requests')
@@ -1801,6 +1899,8 @@
   // ════════════════════════════════════════════
   async function loadArtistQueue() {
     if (!currentGig) return;
+    _refreshQueueMarks();
+    const [performers, gigTabs] = await Promise.all([_getPerformers(currentGig), _getGigTabs(currentGig)]);
     const { data: requests } = await db.from('requests')
       .select('*, songs(title, original_artist, ug_tabs), gig_songs(id, vote_count), voter_sessions(display_name)')
       .eq('gig_id', currentGig.id)
@@ -1856,7 +1956,7 @@
       g.totalVotes += voteMap[req.id] || 0;
       (voterMap[req.id] || []).forEach(n => g.allVoterNames.push(n));
       if (req.voter_sessions?.display_name) g.requesters.push(req.voter_sessions.display_name);
-      if (req.message) g.messages.push({ name: req.voter_sessions?.display_name, msg: req.message });
+      if (req.message && req.voter_session_id) g.messages.push({ name: req.voter_sessions?.display_name, msg: req.message });
       if (req.status === 'playing') g.isPlaying = true;
     });
 
@@ -1919,12 +2019,10 @@
           <div class="queue-song-meta">${g.song?.original_artist || ''} · ${votes > 0
             ? `<button type="button" draggable="false" style="background:none;border:none;padding:2px 4px;margin:0;font:inherit;cursor:pointer;color:var(--neon3);text-decoration:underline dotted;" onclick="event.stopPropagation();showVoters(event,'${sid}')">${votes} ${t('lbl-votes')}</button>`
             : `<span>${votes} ${t('lbl-votes')}</span>`}</div>
+          ${_performerHtml(performers[sid])}
           ${reqNames ? `<div class="requester-badge">${multiReq ? '👥' : '🎵'} ${t('lbl-requested-by')} ${reqNames}${multiReq ? ` <span class="multi-req-badge">${g.reqs.length}×</span>` : ''}</div>` : ''}
           ${g.messages.map(m => `<div class="queue-message-item">${m.name ? `<strong>${m.name}:</strong> ` : ''}"${m.msg}"</div>`).join('')}
-          ${g.ug ? `<a href="${g.ug}" target="_blank" class="ug-link" onclick="event.stopPropagation()">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77A5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
-            Tabs / Akkoorden
-          </a>` : ''}
+          ${_tabsLinkHtml(sid in gigTabs ? gigTabs[sid] : { url: g.ug })}
         </div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           ${isPlaying
@@ -1980,8 +2078,6 @@
       el.style.display = count > 0 ? 'inline' : 'none';
     });
 
-    // Admin dropdown wordt geïnitialiseerd vanuit loadArtistSongbook (allSongs moet gevuld zijn)
-
     if (!requests || requests.length === 0) {
       list.innerHTML = `<div class="empty-state"><p>${t('empty-requests')}</p></div>`; return;
     }
@@ -2025,75 +2121,81 @@
     }).join('');
   }
 
-  // Admin song search dropdown
-  let _adminSearchBound = false;
-  function initAdminSongSearch() {
-    const input = document.getElementById('admin-add-song-input');
-    const hidden = document.getElementById('admin-add-song-select');
-    const dropdown = document.getElementById('admin-add-song-dropdown');
-    if (!input || !hidden || !dropdown || allSongs.length === 0) return;
+  // Nummerlijst van de gig voor artiest/admin, zelfde nummers als het publiek ziet
+  let gigListSort = 'alpha', gigListCore = false, gigListArtist = 'all';
+  let _gigList = { artists: [], items: [] };
+  let _queuedSongs = {}; // song_id -> status
 
-    if (_adminSearchBound) return;
-    _adminSearchBound = true;
-
-    function renderOptions(filter) {
-      const q = (filter || '').toLowerCase();
-      const matches = q
-        ? allSongs.filter(s => (s.title + ' ' + (s.original_artist || '')).toLowerCase().includes(q))
-        : allSongs;
-      if (matches.length === 0) {
-        dropdown.innerHTML = `<div style="padding:10px 12px;font-size:12px;color:var(--muted);font-family:var(--font-retro);">Geen resultaten</div>`;
-      } else {
-        dropdown.innerHTML = matches.slice(0, 50).map(s =>
-          `<div class="admin-song-option" data-id="${s.id}" style="padding:9px 12px;font-size:13px;cursor:pointer;border-bottom:1px solid var(--border);">${s.title} — ${s.original_artist || ''}</div>`
-        ).join('');
-      }
-      dropdown.style.display = 'block';
-    }
-
-    input.addEventListener('focus', () => renderOptions(input.value));
-    input.addEventListener('input', () => {
-      hidden.value = '';
-      renderOptions(input.value);
-    });
-
-    dropdown.addEventListener('click', (e) => {
-      const opt = e.target.closest('.admin-song-option');
-      if (!opt) return;
-      hidden.value = opt.dataset.id;
-      input.value = opt.textContent;
-      dropdown.style.display = 'none';
-    });
-
-    document.addEventListener('click', (e) => {
-      if (!e.target.closest('#admin-direct-add')) dropdown.style.display = 'none';
-    });
+  async function loadGigSongList() {
+    const list = document.getElementById('gig-song-list');
+    if (!list) return;
+    if (!currentGig) { _gigList = { artists: [], items: [] }; renderGigSongList(); return; }
+    const gigId = currentGig.id;
+    const data = await _fetchGigSongList(currentGig);
+    if (currentGig?.id !== gigId) return; // intussen van gig gewisseld
+    _gigList = data;
+    await _refreshQueueMarks();
+    renderGigSongList();
   }
 
-  // Punt 14: Admin direct toevoegen aan wachtrij
-  async function adminAddToQueue() {
-    const songId = document.getElementById('admin-add-song-select').value;
-    if (!songId || !currentGig) { showToast('Kies eerst een nummer', 'error'); return; }
+  // Welke nummers staan al in de wachtrij of zijn aangevraagd?
+  async function _refreshQueueMarks() {
+    if (!currentGig) return;
+    const { data } = await db.from('requests').select('song_id, status')
+      .eq('gig_id', currentGig.id).in('status', ['pending', 'approved', 'queued', 'playing']);
+    _queuedSongs = {};
+    (data || []).forEach(r => { if (_queuedSongs[r.song_id] !== 'approved') _queuedSongs[r.song_id] = r.status === 'pending' ? 'pending' : 'approved'; });
+    renderGigSongList();
+  }
 
-    // Haal gig_song_id op
-    const { data: gigSong } = await db.from('gig_songs')
-      .select('id').eq('gig_id', currentGig.id).eq('song_id', songId).limit(1);
+  function setGigListSort(mode) { gigListSort = mode; renderGigSongList(); }
+  function toggleGigListCore() { gigListCore = !gigListCore; renderGigSongList(); }
 
+  function renderGigSongList() {
+    const list = document.getElementById('gig-song-list');
+    if (!list) return;
+    ['alpha', 'artist', 'recent'].forEach(m =>
+      document.getElementById('gig-sort-' + m)?.classList.toggle('badge-neon', m === gigListSort));
+    document.getElementById('gig-filter-core')?.classList.toggle('badge-neon', gigListCore);
+    gigListArtist = _renderArtistFilter('gig-filter-artists', _gigList.artists, gigListArtist, v => { gigListArtist = v; renderGigSongList(); });
+
+    const items = _filterSortSongs(_gigList.items, {
+      query: document.getElementById('gig-song-search')?.value || '',
+      sort: gigListSort, core: gigListCore, artist: gigListArtist
+    });
+    document.getElementById('gig-song-count').textContent = items.length;
+    if (!items.length) { list.innerHTML = `<div class="empty-state"><p>${t('empty-songs')}</p></div>`; return; }
+    const multi = _gigList.artists.length > 1;
+    list.innerHTML = items.map(x => {
+      const states = x.ids.map(id => _queuedSongs[id]);
+      const state = states.includes('approved') ? 'approved' : states.includes('pending') ? 'pending' : null;
+      return `<div class="gig-song-row">
+        <div style="flex:1;min-width:0;">
+          <div class="gig-song-title">${_escHtml(x.songs?.title)}</div>
+          <div class="gig-song-artist">${_escHtml(x.songs?.original_artist)}</div>
+          ${multi ? _performerHtml(x.artistNames) : ''}
+        </div>
+        ${state ? `<span class="badge">${state === 'approved' ? '✓ In wachtrij' : 'Aangevraagd'}</span>`
+          : `<button class="btn btn-primary" onclick="addSongToQueue('${x.song_id}','${x.gigSongId || ''}',this)">+ Wachtrij</button>`}
+      </div>`;
+    }).join('');
+  }
+
+  // Artiest zet zelf een nummer in de wachtrij; het publiek kan er daarna op stemmen
+  async function addSongToQueue(songId, gigSongId, btn) {
+    if (!currentGig) { showToast('Kies eerst een gig', 'error'); return; }
+    btn.disabled = true;
     const { error } = await db.from('requests').insert({
       gig_id: currentGig.id,
       song_id: songId,
-      gig_song_id: gigSong?.[0]?.id || null,
+      gig_song_id: gigSongId || null,
       voter_session_id: null,
       message: 'Direct toegevoegd door artiest',
       status: 'approved'
     });
-
-    if (error) { showToast('Toevoegen mislukt', 'error'); return; }
-    showToast('Nummer direct in wachtrij! 🎵', 'success');
-    const addInput = document.getElementById('admin-add-song-input');
-    if (addInput) addInput.value = '';
-    document.getElementById('admin-add-song-select').value = '';
-    loadArtistQueue();
+    if (error) { btn.disabled = false; showToast('Toevoegen mislukt: ' + error.message, 'error'); return; }
+    showToast('Toegevoegd aan wachtrij 🎵', 'success');
+    loadArtistQueue(); // werkt ook de vinkjes in de lijst bij
   }
 
   // ════════════════════════════════════════════
@@ -2101,6 +2203,9 @@
   // ════════════════════════════════════════════
   async function loadArtistSongbook() {
     if (!currentUser) return;
+    _performerCache = { gigId: null, promise: null }; // repertoire of artiesten kunnen gewijzigd zijn
+    _tabsCache = { key: null, promise: null };
+    loadGigSongList();
 
     // Songbook toont alleen songs van de ingelogde artiest zelf — geen gig nodig
     const ownArtistId = currentArtist?.id;
@@ -2114,6 +2219,8 @@
       .eq('artist_id', ownArtistId);
 
     if (songsErr) { console.error('loadArtistSongbook:', songsErr.message); return; }
+    const ownTabs = {};
+    (await _fetchTabRows([ownArtistId])).forEach(x => { ownTabs[x.song_id] = _tabUrl(x); });
 
     // Probeer song_category op te halen — kolom bestaat mogelijk nog niet
     let categoryMap = {};
@@ -2151,6 +2258,7 @@
           : (gs && gs.active === false ? 'optional' : 'optional'));
       return {
         ...s.songs,
+        ug_tabs: ownTabs[s.songs.id] ?? null, // eigen link, anders de algemene
         song_category: cat,
         _artistName: s.artists?.name,
         _gigSongId: gs?.id || null,
@@ -2159,7 +2267,6 @@
     });
 
     renderSongbook(allSongs);
-    initAdminSongSearch();
   }
 
   function filterSongbook(query) {
@@ -2227,10 +2334,7 @@
             </button>` : ''}
           </div>
         </div>
-        ${song.ug_tabs ? `<a href="${song.ug_tabs}" target="_blank" class="ug-link">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77A5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
-          Tabs / Akkoorden
-        </a>` : ''}
+        ${_tabsLinkHtml({ url: song.ug_tabs })}
       </div>`;
     };
 
@@ -2964,6 +3068,14 @@
     document.getElementById('modal-add-song').classList.add('open');
   }
 
+  // Bewaart de link van de huidige artiest. Geeft een foutmelding terug, of null als het gelukt is.
+  async function _saveOwnTabs(songId, url) {
+    const { data, error } = await db.from('artist_songs').update({ tabs_url: url })
+      .eq('artist_id', currentArtist.id).eq('song_id', songId).select('song_id');
+    if (error) return error.message;
+    return data?.length ? null : 'geen rechten of nummer niet in je songbook';
+  }
+
   async function saveSong() {
     const title    = document.getElementById('song-title').value.trim();
     const artist   = document.getElementById('song-artist').value.trim();
@@ -2976,10 +3088,18 @@
 
     if (!title) { showToast('Vul een titel in', 'error'); return; }
 
+    if (ugTabs && !/^https?:\/\//i.test(ugTabs)) { showToast('Tabs-link moet beginnen met http(s)://', 'error'); return; }
+
     if (editingSongId) {
+      // Akkoordenlink hoort bij de artiest; de algemene link van het nummer blijft staan
+      const oldTabs = allSongs.find(s => s.id === editingSongId)?.ug_tabs || null;
+      if (currentArtist && ugTabs !== oldTabs) {
+        const err = await _saveOwnTabs(editingSongId, ugTabs || '');
+        if (err) { showToast('Akkoordenlink niet opgeslagen: ' + err, 'error'); return; }
+      }
       await db.from('songs').update({
         title, original_artist: artist, key_signature: key,
-        tempo_bpm: bpm, ug_tabs: ugTabs, karaoke_url: karaUrl,
+        tempo_bpm: bpm, karaoke_url: karaUrl,
         is_karaoke_available: isKaraoke,
         song_category: songCat,
         is_active: songCat !== 'archived'
@@ -2988,7 +3108,7 @@
     } else {
       const { data: song, error } = await db.from('songs').insert({
         title, original_artist: artist, key_signature: key,
-        tempo_bpm: bpm, ug_tabs: ugTabs, karaoke_url: karaUrl,
+        tempo_bpm: bpm, ug_tabs: currentArtist ? null : ugTabs, karaoke_url: karaUrl,
         is_karaoke_available: isKaraoke,
         song_category: songCat,
         is_active: songCat !== 'archived',
@@ -2997,6 +3117,10 @@
       if (error) { showToast('Kon nummer niet opslaan', 'error'); return; }
       if (currentArtist) {
         await db.from('artist_songs').insert({ artist_id: currentArtist.id, song_id: song.id });
+        if (ugTabs) {
+          const err = await _saveOwnTabs(song.id, ugTabs);
+          if (err) showToast('Akkoordenlink niet opgeslagen: ' + err, 'error');
+        }
       }
       // Voeg ook toe aan gig_songs
       if (currentGig && song) {
@@ -3023,9 +3147,10 @@
   let csvLinkRows   = []; // al in DB maar nog niet gekoppeld aan deze artiest
   let csvSkipRows   = []; // al gekoppeld aan deze artiest
   let csvErrorRows  = [];
+  let csvTabRows    = []; // al in songbook, maar met een andere akkoordenlink: { song_id, url }
 
   function openCSVImportModal() {
-    csvValidRows = []; csvLinkRows = []; csvSkipRows = []; csvErrorRows = [];
+    csvValidRows = []; csvLinkRows = []; csvSkipRows = []; csvErrorRows = []; csvTabRows = [];
     const fileInput = document.getElementById('csv-file-input');
     if (fileInput) fileInput.value = '';
     document.getElementById('csv-preview-section').style.display = 'none';
@@ -3046,15 +3171,18 @@
     if (!file) return;
 
     // Songs die al gekoppeld zijn aan deze artiest (echte duplicaten → overslaan)
-    let ownKeys = new Set();
+    let ownKeys = new Map(); // key → { song_id, url }
     if (currentArtist) {
       const { data: existing } = await db.from('artist_songs')
-        .select('songs(title, original_artist)').eq('artist_id', currentArtist.id);
+        .select('song_id, songs(title, original_artist)').eq('artist_id', currentArtist.id);
+      const tabs = {};
+      (await _fetchTabRows([currentArtist.id])).forEach(x => { tabs[x.song_id] = _tabUrl(x); });
       (existing || []).forEach(row => {
         if (row.songs?.title) {
-          ownKeys.add(
+          ownKeys.set(
             row.songs.title.trim().toLowerCase() + '|' +
-            (row.songs.original_artist || '').trim().toLowerCase()
+            (row.songs.original_artist || '').trim().toLowerCase(),
+            { song_id: row.song_id, url: tabs[row.song_id] || null }
           );
         }
       });
@@ -3138,7 +3266,7 @@
   }
 
   function _previewCSV(results, ownKeys, globalSongMap) {
-    csvValidRows = []; csvLinkRows = []; csvSkipRows = []; csvErrorRows = [];
+    csvValidRows = []; csvLinkRows = []; csvSkipRows = []; csvErrorRows = []; csvTabRows = [];
 
     results.data.forEach((row, idx) => {
       const rowNum = idx + 2; // rij 1 = header
@@ -3147,7 +3275,10 @@
         csvErrorRows.push({ rowNum, errors: result.errors });
       } else {
         const key = result.data.title.toLowerCase() + '|' + result.data.original_artist.toLowerCase();
-        if (ownKeys.has(key)) {
+        const own = ownKeys.get(key);
+        if (own && result.data.ug_tabs && result.data.ug_tabs !== own.url) {
+          csvTabRows.push({ song_id: own.song_id, url: result.data.ug_tabs, title: result.data.title, original_artist: result.data.original_artist, song_category: result.data.song_category });
+        } else if (own) {
           csvSkipRows.push({ rowNum, title: result.data.title, artist: result.data.original_artist });
         } else if (globalSongMap[key]) {
           // Bestaat al in DB, maar nog niet gekoppeld aan deze artiest
@@ -3163,12 +3294,14 @@
     summaryEl.innerHTML =
       `<span class="csv-summary-pill valid">✓ ${csvValidRows.length} nieuw</span>` +
       (csvLinkRows.length  ? `<span class="csv-summary-pill link">↷ ${csvLinkRows.length} al bekend, wordt gekoppeld</span>` : '') +
+      (csvTabRows.length   ? `<span class="csv-summary-pill link">🎸 ${csvTabRows.length} akkoordenlink${csvTabRows.length !== 1 ? 's' : ''} bijwerken</span>` : '') +
       (csvSkipRows.length  ? `<span class="csv-summary-pill skipped">↷ ${csvSkipRows.length} al in songbook</span>` : '') +
       (csvErrorRows.length ? `<span class="csv-summary-pill error">✗ ${csvErrorRows.length} ongeldig</span>` : '');
 
     // Preview tabel (eerste 10 nieuwe rijen; link-rijen worden ook getoond)
     const tableWrap = document.getElementById('csv-preview-table-wrap');
-    const previewRows = [...csvValidRows, ...csvLinkRows].slice(0, 10);
+    const allRows = [...csvValidRows, ...csvLinkRows, ...csvTabRows];
+    const previewRows = allRows.slice(0, 10);
     if (previewRows.length > 0) {
       const catLabel = { core: '⭐ Vast', optional: '🎵 Optioneel', archived: '🗃 Archief' };
       tableWrap.innerHTML =
@@ -3182,8 +3315,8 @@
             + `<td style="white-space:nowrap;">${catLabel[r.song_category] || '🎵'}</td></tr>`
           ).join('')
         + '</tbody></table>'
-        + (previewRows.length < csvValidRows.length + csvLinkRows.length
-            ? `<div style="font-family:var(--font-retro);font-size:10px;color:var(--muted);padding:6px 10px;">... en nog ${csvValidRows.length + csvLinkRows.length - 10} meer</div>`
+        + (previewRows.length < allRows.length
+            ? `<div style="font-family:var(--font-retro);font-size:10px;color:var(--muted);padding:6px 10px;">... en nog ${allRows.length - 10} meer</div>`
             : '');
     } else {
       tableWrap.innerHTML = '<div style="padding:12px;font-family:var(--font-retro);font-size:11px;color:var(--muted);">Geen geldige rijen gevonden.</div>';
@@ -3207,7 +3340,7 @@
     // Bevestigingsknop
     const confirmBtn = document.getElementById('btn-confirm-csv-import');
     const labelEl    = document.getElementById('lbl-confirm-csv');
-    const count      = csvValidRows.length + csvLinkRows.length;
+    const count      = allRows.length;
     if (labelEl) labelEl.textContent = `Importeer ${count} nummer${count !== 1 ? 's' : ''}`;
     confirmBtn.disabled = count === 0;
 
@@ -3215,7 +3348,7 @@
   }
 
   async function confirmCSVImport() {
-    if (!csvValidRows.length && !csvLinkRows.length) return;
+    if (!csvValidRows.length && !csvLinkRows.length && !csvTabRows.length) return;
 
     const btn   = document.getElementById('btn-confirm-csv-import');
     const label = document.getElementById('lbl-confirm-csv');
@@ -3224,9 +3357,12 @@
 
     // Stap 1: insert écht nieuwe songs
     let newIds = [];
+    const tabsById = {}; // song_id → akkoordenlink van deze artiest
+    csvLinkRows.forEach(r => { if (r.ug_tabs) tabsById[r._existingSongId] = r.ug_tabs; });
+    const rowKey = r => r.title + '|' + r.original_artist;
     if (csvValidRows.length > 0) {
       const { data: inserted, error } = await db.from('songs')
-        .insert(csvValidRows).select('id');
+        .insert(csvValidRows.map(r => currentArtist ? { ...r, ug_tabs: null } : r)).select('id, title, original_artist');
       if (error) {
         showToast('Import mislukt: ' + error.message, 'error');
         btn.disabled = false;
@@ -3234,6 +3370,9 @@
         return;
       }
       newIds = inserted.map(s => s.id);
+      const urlByKey = {};
+      csvValidRows.forEach(r => { urlByKey[rowKey(r)] = r.ug_tabs; });
+      inserted.forEach(s => { if (urlByKey[rowKey(s)]) tabsById[s.id] = urlByKey[rowKey(s)]; });
     }
 
     // Stap 2: IDs van songs die al in DB bestonden (enkel koppelen)
@@ -3261,6 +3400,13 @@
       }
     }
 
+    // Stap 3b: eigen akkoordenlinks opslaan (nieuw, gekoppeld en al in songbook)
+    csvTabRows.forEach(r => { tabsById[r.song_id] = r.url; });
+    let tabErrors = [];
+    if (currentArtist) {
+      tabErrors = (await Promise.all(Object.entries(tabsById).map(([id, url]) => _saveOwnTabs(id, url)))).filter(Boolean);
+    }
+
     // Stap 4: gig_songs voor nieuwe songs direct toevoegen
     if (currentGig && newIds.length) {
       await db.from('gig_songs').insert(
@@ -3282,11 +3428,11 @@
     }
 
     const skippedTotal = csvSkipRows.length + csvErrorRows.length;
-    const msg = skippedTotal > 0
-      ? `${allIds.length} nummers gekoppeld, ${skippedTotal} overgeslagen`
-      : `${allIds.length} nummers gekoppeld ✓`;
-
-    showToast(msg, 'success');
+    const parts = [`${allIds.length} nummers gekoppeld`];
+    if (csvTabRows.length) parts.push(`${csvTabRows.length} akkoordenlinks bijgewerkt`);
+    if (skippedTotal) parts.push(`${skippedTotal} overgeslagen`);
+    if (tabErrors.length) showToast(`${tabErrors.length} akkoordenlinks niet opgeslagen: ${tabErrors[0]}`, 'error');
+    else showToast(parts.join(', ') + ' ✓', 'success');
     closeModal('modal-csv-import');
     loadArtistSongbook();
   }
@@ -3653,6 +3799,7 @@
     if (btab) btab.classList.add('active');
     if (tab === 'reviews') loadArtistReviews();
     if (tab === 'analytics') loadAnalyticsSummary();
+    if (tab === 'requests') loadGigSongList();
     if (tab === 'requests') {
       ['requests-pending-count', 'requests-pending-count-btab'].forEach(id => {
         const el = document.getElementById(id);
@@ -3880,7 +4027,6 @@
       badge.textContent = currentUser.role === 'admin' ? 'ADMIN' : 'ARTIEST';
       badge.className = currentUser.role === 'admin' ? 'badge badge-red' : 'badge badge-chrome';
       if (currentUser.role === 'admin') {
-        document.getElementById('admin-direct-add').style.display = 'block';
         document.getElementById('itab-analytics-btn').style.display = '';
       }
       showView('view-artist');

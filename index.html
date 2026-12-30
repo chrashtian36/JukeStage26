@@ -332,6 +332,7 @@
         <button class="badge badge-neon" style="cursor:pointer;padding:5px 12px;font-size:11px;" id="song-sort-recent" onclick="setSongSort('recent',this)">🕒 Nieuw toegevoegd</button>
         <button class="badge" style="cursor:pointer;padding:5px 12px;font-size:11px;background:var(--surface2);color:var(--muted);border:1px solid var(--border);" id="song-filter-core" onclick="toggleCoreFilter(this)">⭐ Vast repertoire</button>
       </div>
+      <div class="song-pills" id="song-filter-artists" style="display:none;"></div>
       <div id="voter-song-list"><div class="empty-state"><p>Laden...</p></div></div>
     </div>
 
@@ -493,19 +494,19 @@
         <div style="font-family:var(--font-retro);font-size:11px;letter-spacing:2px;color:var(--muted);text-transform:uppercase;"><span id="lbl-new-requests-header">Nieuwe Aanvragen</span></div>
         <span class="badge badge-neon" id="requests-count-badge">0 nieuw</span>
       </div>
-      <!-- Admin: nummer direct toevoegen aan wachtrij (punt 14) -->
-      <div id="admin-direct-add" style="display:none;background:rgba(255,107,0,0.06);border:1px solid rgba(255,107,0,0.2);border-radius:12px;padding:12px;margin-bottom:14px;">
-        <div style="font-family:var(--font-retro);font-size:10px;letter-spacing:2px;color:var(--neon);margin-bottom:8px;text-transform:uppercase;" id="lbl-admin-add">Direct toevoegen aan wachtrij</div>
-        <div style="display:flex;gap:8px;position:relative;">
-          <div style="flex:1;position:relative;">
-            <input type="text" class="input-field" id="admin-add-song-input" style="font-size:13px;width:100%;box-sizing:border-box;" placeholder="Zoek een nummer..." autocomplete="off">
-            <input type="hidden" id="admin-add-song-select" value="">
-            <div id="admin-add-song-dropdown" style="display:none;position:absolute;top:100%;left:0;right:0;max-height:200px;overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:0 0 12px 12px;z-index:50;"></div>
-          </div>
-          <button class="btn btn-primary" style="padding:9px 16px;font-size:11px;" onclick="adminAddToQueue()" id="btn-add-to-queue">+ Wachtrij</button>
-        </div>
-      </div>
       <div id="artist-requests-list"></div>
+
+      <!-- Alle nummers van de gig: artiest zet zelf de lijst klaar -->
+      <div style="font-family:var(--font-retro);font-size:11px;letter-spacing:2px;color:var(--muted);text-transform:uppercase;padding:18px 0 10px;">Nummers in deze gig (<span id="gig-song-count">0</span>)</div>
+      <input type="text" class="input-field" id="gig-song-search" placeholder="Zoek een nummer of artiest..." data-i18n-ph="ph-search-song" autocomplete="off" oninput="renderGigSongList()">
+      <div class="song-pills" id="gig-filter-artists" style="display:none;margin-top:10px;"></div>
+      <div class="song-pills" style="margin-top:10px;">
+        <button class="badge song-pill" id="gig-sort-alpha" onclick="setGigListSort('alpha')">A–Z</button>
+        <button class="badge song-pill" id="gig-sort-artist" onclick="setGigListSort('artist')">Artiest A–Z</button>
+        <button class="badge song-pill" id="gig-sort-recent" onclick="setGigListSort('recent')">🕒 Nieuw toegevoegd</button>
+        <button class="badge song-pill" id="gig-filter-core" onclick="toggleGigListCore()">⭐ Vast repertoire</button>
+      </div>
+      <div id="gig-song-list"></div>
     </div>
 
     <!-- SONGBOOK TAB -->
@@ -593,7 +594,7 @@
           <input type="datetime-local" class="input-field" id="settings-gig-date">
         </div>
         <div class="toggle-row">
-          <div><div class="toggle-label" id="lbl-allow-requests">Aanvragen toestaan</div><div class="toggle-sub" id="lbl-allow-requests-sub">Publiek kan nummers aanvragen</div></div>
+          <div><div class="toggle-label" id="lbl-allow-requests">Aanvragen toestaan</div><div class="toggle-sub" id="lbl-allow-requests-sub">Uit: publiek kan alleen stemmen op de lijst die jij klaarzet</div></div>
           <button class="toggle on" id="toggle-requests" onclick="this.classList.toggle('on')"></button>
         </div>
         <div class="toggle-row">
@@ -797,6 +798,7 @@
     </div>
     <div class="input-group">
       <label class="input-label" id="lbl-song-ug">Tabs / Akkoorden URL</label>
+      <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Alleen voor jou als artiest. Anderen houden hun eigen link.</div>
       <input type="url" class="input-field" id="song-ug" placeholder="https://tabs.ultimate-guitar.com/...">
     </div>
     <div class="input-group">
